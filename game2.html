@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Base Trader: The Volatility Dodge</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/ethers@6.8.0/dist/ethers.umd.min.js"></script> 
+
+    <style>
+        body {
+            margin: 0;
+            background-color: #0c0c1e;
+            font-family: 'Inter', sans-serif;
+            color: #ecf0f1;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+        }
+        .game-container {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 20px;
+            padding: 20px;
+            background: #1a1a38;
+            border-radius: 12px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+            max-width: 800px;
+            margin: 20px auto;
+        }
+        #gameCanvas {
+            border: 4px solid #3498db;
+            background-color: #0f1025;
+            box-shadow: inset 0 0 10px rgba(52, 152, 219, 0.5);
+            cursor: pointer;
+        }
+        .control-button {
+            padding: .5rem 1.25rem;
+            border-radius: .75rem;
+            font-weight: 700;
+            transition: all .2s;
+            background-color: #f39c12;
+            color: #1a1a38;
+            box-shadow: 0 4px #d35400;
+        }
+        .control-button:hover {
+            transform: translateY(-2px);
+        }
+        .small { font-size: .9rem; color: #cbd5e1; }
+        .pill { background: #111827; padding: .25rem .5rem; border-radius: .5rem; }
+        .leaderboard-row { display:flex; gap:12px; align-items:center; justify-content:space-between; padding:8px 12px; border-radius:8px; background: rgba(255,255,255,0.02); }
+    </style>
+</head>
+<body>
+    <div class="game-container">
+        
+        <div class="w-full flex justify-between items-center">
+            <div>
+                <h1 class="text-3xl font-extrabold text-[#9b59b6] mb-1">BASE TRADER: VOLATILITY DODGE</h1>
+                <div class="small">Arrows to move • Space to fire • Save your high score (gasless) on Base</div>
+            </div>
+            <div class="flex items-center gap-3">
+                <button id="connectWalletBtn" class="control-button">Connect Wallet</button>
+                <div id="walletAddress" class="pill small">Not connected</div>
+            </div>
+        </div>
+
+        <canvas id="gameCanvas" width="800" height="520"></canvas>
+        
+        <div id="game-controls" class="mt-4 flex gap-4 items-center">
+            <button id="pauseButton" class="control-button">Pause (P)</button>
+            <button id="showLeaderboardBtn" class="control-button">Show Leaderboard</button>
+            <p class="text-sm text-gray-400">Arrows to move, Spacebar to fire. Your best score will be saved on Base (via relayer).</p>
+        </div>
+
+        <div id="leaderboardModal" style="display:none; width:100%; max-width:720px; margin-top:16px;">
+            <h2 class="text-xl font-bold">Top 100 Leaderboard</h2>
+            <div id="leaderboardList" style="margin-top:8px; display:flex; flex-direction:column; gap:8px; max-height:360px; overflow:auto;"></div>
+            <div style="margin-top:8px; display:flex; gap:8px; justify-content:flex-end;">
+                <button id="closeLeaderboardBtn" class="control-button">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+    // --------------------
+    // CONFIG 
+    // --------------------
+    const FORWARDER_ADDRESS = "0xREPLACE_FORWARDER_ADDRESS";
+    const GASLESS_SCORE_ADDRESS = "0xREPLACE_GASLESSSCORE_ADDRESS";
+    const RELAYER_API = "https://YOUR_RELAYER_DOMAIN/relay";
+    const LEADERBOARD_API = "https://YOUR_BACKEND_DOMAIN/api/leaderboard";
+
+    // --------------------
+    // Ethers + Wallet (Fixed Robust Multi-Wallet Support)
+    // --------------------
+    let provider = null;
+    let signer = null;
+    let userAddress = null;
+
+    const connectWalletBtn = document.getElementById("connectWalletBtn");
+    const walletAddressText = document.getElementById("walletAddress");
+    const showLeaderboardBtn = document.getElementById("showLeaderboardBtn");
+    const leaderboardModal = document.getElementById("leaderboardModal");
+    const leaderboardList = document.getElementById("leaderboardList");
+    const closeLeaderboardBtn = document.getElementById("closeLeaderboardBtn");
+
+    /* Detect multi-injected wallets (Rabby, Coinbase, MetaMask, etc.) */
+    function getInjectedProvider() {
+        if (!window.ethereum) return null;
+        const eth = window.ethereum;
+        
+        if (eth.providers && Array.isArray(eth.providers)) {
+            const metamask = eth.providers.find(p => p.isMetaMask);
+            if (metamask) return metamask;
+            const coinbase = eth.providers.find(p => p.isCoinbaseWallet);
+            if (coinbase) return coinbase;
+            const rabby = eth.providers.find(p => p.isRabby);
+            if (rabby) return rabby;
+            return eth.providers[0];
+        }
+        return eth;
+    }
+
+    /* 🔥 NEW FIX: Wait for window.ethereum to be fully injected (timeout default 2000ms) */
+    function waitForInjectedProvider(timeout = 2000) {
+        return new Promise((resolve) => {
+            const injected = getInjectedProvider();
+            if (injected) return resolve(injected);
+
+            const start = Date.now();
+            const interval = setInterval(() => {
+                const updatedInjected = getInjectedProvider();
+                if (updatedInjected) {
+                    clearInterval(interval);
+                    return resolve(updatedInjected);
+                }
+                if (Date.now() - start > timeout) {
+                    clearInterval(interval);
+                    return resolve(null);
+                }
+            }, 50);
+        });
+    }
+
+    /* Connect Wallet */
+    async function connectWallet() {
+        // Wait up to 2 seconds for the injected provider to appear
+        const injected = await waitForInjectedProvider(2000); 
+
+        if (!injected) {
+            alert("Please install a browser wallet (MetaMask, Coinbase, Rabby, etc.)");
+            return;
+        }
+
+        try {
+            await injected.request({ method: "eth_requestAccounts" });
+
+            provider = new ethers.BrowserProvider(injected);
+            signer = await provider.getSigner();
+            userAddress = await signer.getAddress();
+
+            walletAddressText.textContent =
+                userAddress.slice(0, 6) + "..." + userAddress.slice(-4);
+            connectWalletBtn.textContent = "Connected";
+            
+            attachWalletListeners(injected);
+
+            // Switch to Base
+            try {
+                await injected.request({
+                    method: "wallet_switchEthereumChain",
+                    params: [{ chainId: "0x2105" }],
+                });
+            } catch (err) {
+                if (err.code === 4902 || err?.message?.includes('Unrecognized chain ID')) {
+                    await injected.request({
+                        method: "wallet_addEthereumChain",
+                        params: [
+                            {
+                                chainId: "0x2105",
+                                chainName: "Base Mainnet",
+                                rpcUrls: ["https://mainnet.base.org"],
+                                nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
+                            },
+                        ],
+                    });
+                } else {
+                    console.warn('switchToBase error', err);
+                }
+            }
+        } catch (err) {
+            console.error("Wallet connect error:", err);
+            alert("Failed to connect wallet: " + (err?.message || err));
+        }
+    }
+
+    function attachWalletListeners(eth) {
+        eth.on && eth.on('accountsChanged', (accounts) => {
+            if (!accounts || accounts.length === 0) {
+                userAddress = null;
+                walletAddressText.textContent = 'Not connected';
+                connectWalletBtn.textContent = 'Connect Wallet';
+                console.log('wallet disconnected');
+            } else {
+                userAddress = accounts[0];
+                walletAddressText.textContent = userAddress.substring(0,6) + '...' + userAddress.slice(-4);
+                connectWalletBtn.textContent = 'Connected';
+                provider = new ethers.BrowserProvider(eth);
+                signer = provider.getSigner();
+                console.log('accountsChanged ->', userAddress);
+            }
+        });
+
+        eth.on && eth.on('chainChanged', (chainId) => {
+            console.log('chainChanged', chainId);
+        });
+    }
+
+    // --------------------
+    // EIP-712 Signing for MinimalForwarder
+    // --------------------
+    const forwarderAbi = [
+        "function getNonce(address from) view returns (uint256)"
+    ];
+
+    async function getNonce(address) {
+        if (!provider) {
+            provider = new ethers.BrowserProvider(window.ethereum);
+        }
+        const forwarder = new ethers.Contract(FORWARDER_ADDRESS, forwarderAbi, provider);
+        const n = await forwarder.getNonce(address);
+        return n.toString();
+    }
+
+    async function signForwardRequest(request) {
+        if (!signer) {
+            throw new Error('No signer available');
+        }
+
+        const domain = { name: 'MinimalForwarder' };
+        const types = {
+            ForwardRequest: [
+                { name: 'from', type: 'address' },
+                { name: 'to', type: 'address' },
+                { name: 'value', type: 'uint256' },
+                { name: 'gas', type: 'uint256' },
+                { name: 'nonce', type: 'uint256' },
+                { name: 'data', type: 'bytes' }
+            ]
+        };
+
+        const value = {
+            from: request.from,
+            to: request.to,
+            value: request.value,
+            gas: request.gas,
+            nonce: request.nonce,
+            data: request.data
+        };
+
+        const signature = await signer.signTypedData(domain, types, value);
+        return signature;
+    }
+
+    async function signAndRelaySaveHighScore(score) {
+        if (!signer || !userAddress) {
+            console.warn('wallet not connected');
+            return null;
+        }
+
+        const iface = new ethers.Interface(["function saveHighScore(uint256 score)"]);
+        const data = iface.encodeFunctionData('saveHighScore', [score]);
+
+        const nonce = await getNonce(userAddress);
+
+        const request = {
+            from: userAddress,
+            to: GASLESS_SCORE_ADDRESS,
+            value: 0,
+            gas: 200000,
+            nonce: nonce,
+            data: data
+        };
+
+        const signature = await signForwardRequest(request);
+
+        try {
+            const resp = await fetch(RELAYER_API, {
+                method: 'POST',
+                headers: { 'Content-Type':'application/json' },
+                body: JSON.stringify({ request, signature })
+            });
+
+            if (!resp.ok) {
+                const text = await resp.text();
+                console.error('Relayer error', text);
+                return null;
+            }
+
+            const j = await resp.json();
+
+            try {
+                if (LEADERBOARD_API && !LEADERBOARD_API.includes('YOUR_BACKEND_DOMAIN')) {
+                    await fetch(LEADERBOARD_API + '/update', {
+                        method: 'POST',
+                        headers: {'Content-Type':'application/json'},
+                        body: JSON.stringify({ address: userAddress, score: score, txHash: j.txHash })
+                    });
+                }
+            } catch(e) { console.warn('leaderboard backend update failed', e); }
+
+            return j;
+        } catch (err) {
+            console.error('Failed to POST to relayer', err);
+            return null;
+        }
+    }
+
+    // --------------------
+    // Leaderboard UI
+    // --------------------
+    showLeaderboardBtn.onclick = async () => {
+        if (leaderboardModal.style.display === 'none' || leaderboardModal.style.display === '') {
+            leaderboardModal.style.display = 'block';
+            leaderboardList.innerHTML = '<div class="small">Loading...</div>';
+            try {
+                const resp = await fetch(LEADERBOARD_API + '/top100');
+                if (!resp.ok) throw new Error('Leaderboard API error');
+                const top = await resp.json();
+                renderLeaderboard(top);
+            } catch (err) {
+                leaderboardList.innerHTML = '<div class="small">Could not fetch leaderboard. Make sure your backend provides GET /top100</div>';
+                console.error(err);
+            }
+        } else {
+            leaderboardModal.style.display = 'none';
+        }
+    };
+
+    closeLeaderboardBtn.onclick = () => { leaderboardModal.style.display = 'none'; };
+
+    function renderLeaderboard(items) {
+        leaderboardList.innerHTML = '';
+        if (!items || items.length === 0) {
+            leaderboardList.innerHTML = '<div class="small">No entries yet</div>';
+            return;
+        }
+        items.slice(0,100).forEach((it, idx) => {
+            const row = document.createElement('div');
+            row.className = 'leaderboard-row';
+            row.innerHTML = `<div style="display:flex;gap:12px;align-items:center;"><div class="pill">#${idx+1}</div><div style="min-width:160px">${it.address.substring(0,6)}...${it.address.slice(-4)}</div></div><div><strong>${it.score}</strong></div>`;
+            leaderboardList.appendChild(row);
+        });
+    }
+
+    // --------------------
+    // Game Logic
+    // --------------------
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const pauseButton = document.getElementById('pauseButton');
+
+    let score = 0;
+    let running = false;
+    let isPaused = false;
+    let keys = {};
+    let projectiles = [];
+    let enemies = [];
+    let enemySpawnTimer = 0;
+    let lastFireTime = 0;
+    const FIRE_RATE = 150;
+
+    class Player { constructor(){ this.width=60; this.height=60; this.x=canvas.width/2-this.width/2; this.y=canvas.height-this.height-20; this.speed=6;} draw(){ ctx.fillStyle='#4a4a4a'; ctx.fillRect(this.x+25,this.y+35,10,10); ctx.fillRect(this.x+20,this.y+45,20,5); ctx.fillStyle='#34495e'; ctx.fillRect(this.x+5,this.y-20,50,40); ctx.fillStyle='#2ecc71'; ctx.shadowColor='#2ecc71'; ctx.shadowBlur=15; ctx.fillRect(this.x+10,this.y-15,40,30); ctx.shadowBlur=0; ctx.fillStyle='#555555'; ctx.fillRect(this.x,this.y+25,60,10); ctx.fillStyle='#f39c12'; ctx.fillRect(this.x+15,this.y+10,30,20); ctx.fillStyle='#f9e79f'; ctx.fillRect(this.x+5,this.y+15,10,5); ctx.fillRect(this.x+45,this.y+15,10,5); ctx.beginPath(); ctx.arc(this.x+this.width/2,this.y+5,10,0,Math.PI*2); ctx.fill(); } update(){ if(keys['ArrowLeft'] && this.x>0) this.x-=this.speed; if(keys['ArrowRight'] && this.x<canvas.width-this.width) this.x+=this.speed; if(keys['ArrowUp'] && this.y>0) this.y-=this.speed; if(keys['ArrowDown'] && this.y<canvas.height-this.height) this.y+=this.speed; }}
+    class Projectile { constructor(x,y){ this.x=x; this.y=y; this.width=5; this.height=12; this.speed=12; this.color='#e74c3c'; } draw(){ ctx.fillStyle=this.color; ctx.fillRect(this.x,this.y,this.width,this.height);} update(){ this.y-=this.speed; }}
+    class Enemy { constructor(x,y,type,currentScore){ this.x=x; this.y=y; this.width= type==='bearish_large'?35:25; this.height= type==='bearish_fast'?40:60; this.type=type; this.color = type==='bullish'?'#2ecc71':'#e74c3c'; const scoreFactor = Math.min(6, currentScore/500); let baseSpeed = (Math.random()*1+2)+scoreFactor*2; if(type==='bearish_fast') baseSpeed *=1.5; this.speed = baseSpeed;} draw(){ ctx.fillStyle='#bdc3c7'; ctx.fillRect(this.x+this.width/2-1,this.y-10,2,6); ctx.fillRect(this.x+this.width/2-1,this.y+this.height+4,2,6); ctx.fillStyle=this.color; ctx.fillRect(this.x,this.y,this.width,this.height);} update(){ this.y+=this.speed; }}
+
+    const player = new Player();
+
+    document.addEventListener('keydown',(e)=>{ keys[e.key]=true; if(e.key===' ' && running && !isPaused){ const now=Date.now(); if(now-lastFireTime>FIRE_RATE){ const newProjectile=new Projectile(player.x+player.width/2-2.5,player.y); projectiles.push(newProjectile); lastFireTime=now; } e.preventDefault(); } else if(e.key===' ' && !running){ resetGame(); e.preventDefault(); } else if(e.key==='p' || e.key==='P'){ togglePause(); } });
+    document.addEventListener('keyup',(e)=>{ keys[e.key]=false; });
+    pauseButton.addEventListener('click', togglePause);
+    canvas.addEventListener('click', ()=>{ if(running) togglePause(); });
+
+    function checkCollision(a,b){ return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y; }
+
+    function togglePause(){ if(!running) return; isPaused = !isPaused; pauseButton.textContent = isPaused ? 'Resume (P)' : 'Pause (P)'; if(!isPaused) gameLoop(); }
+
+    function spawnEnemy(){ const x = Math.random()*(canvas.width-50)+25; let type; const rand = Math.random(); if(rand < 0.03) { type = 'bullish'; } else { if(rand < 0.55) type = 'bearish_std'; else if(rand < 0.80) type = 'bearish_fast'; else type = 'bearish_large'; } enemies.push(new Enemy(x,-70,type,score)); }
+
+    function update(){ if(!running || isPaused) return; player.update(); projectiles.forEach((p,pi)=>{ p.update(); if(p.y<0) projectiles.splice(pi,1); }); enemySpawnTimer++; const currentSpawnRate = Math.max(10, 40 - Math.floor(score/15)); if(enemySpawnTimer >= currentSpawnRate){ spawnEnemy(); enemySpawnTimer=0; } for(let i=enemies.length-1;i>=0;i--){ const enemy = enemies[i]; enemy.update(); if(enemy.type !== 'bullish' && checkCollision(player, enemy)){ running = false; gameOver(); return; } if(enemy.type === 'bullish' && checkCollision(player, enemy)){ score += 75; enemies.splice(i,1); continue; } for(let j=projectiles.length-1;j>=0;j--){ const projectile = projectiles[j]; if(checkCollision(projectile, enemy)){ projectiles.splice(j,1); if(enemy.type !== 'bullish'){ enemies.splice(i,1); score += 15; break; } else { score = Math.max(0, score - 10); } } } if(enemy.y > canvas.height){ enemies.splice(i,1); if(enemy.type !== 'bullish'){ score = Math.max(0, score -5); } } } }
+
+    function draw(){ ctx.clearRect(0,0,canvas.width,canvas.height); player.draw(); projectiles.forEach(p=>p.draw()); enemies.forEach(e=>e.draw()); ctx.fillStyle = '#ecf0f1'; ctx.font='24px Inter'; ctx.fillText(`PROFIT: ${score} ETH`, 10, 30); if(isPaused){ ctx.fillStyle='rgba(0,0,0,0.7)'; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.fillStyle='#f39c12'; ctx.font='60px Impact'; ctx.textAlign='center'; ctx.fillText('PAUSED', canvas.width/2, canvas.height/2); ctx.fillStyle='white'; ctx.font='30px Inter'; ctx.fillText('Press P or Click to Resume', canvas.width/2, canvas.height/2 + 50); } }
+
+    function gameLoop(){ update(); draw(); if(running && !isPaused) requestAnimationFrame(gameLoop); }
+
+    async function gameOver(){ running = false; isPaused = false; pauseButton.textContent = 'Pause (P)'; ctx.fillStyle='rgba(0,0,0,0.9)'; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.fillStyle='#e74c3c'; ctx.font='60px Impact'; ctx.textAlign='center'; ctx.fillText('GAME OVER: LIQUIDATION EVENT!', canvas.width/2, canvas.height/2 - 40); ctx.fillStyle='white'; ctx.font='30px Inter'; ctx.fillText(`Final Profit: ${score} ETH`, canvas.width/2, canvas.height/2 + 20); ctx.fillText('Press SPACE to Restart Trading', canvas.width/2, canvas.height/2 + 70);
+
+        try {
+            if (userAddress) {
+                const currentHighKey = 'bt_high_' + userAddress;
+                const prev = Number(localStorage.getItem(currentHighKey) || '0');
+                if (score > prev) {
+                    localStorage.setItem(currentHighKey, String(score));
+                    const res = await signAndRelaySaveHighScore(score);
+                    if (res && res.txHash) {
+                        console.log('Relayed tx:', res.txHash);
+                        alert('High score saved on Base (tx: ' + res.txHash + ')');
+                    } else {
+                        console.warn('Could not relay score');
+                    }
+                } else {
+                    console.log('Score not higher than local best, not saved on-chain');
+                }
+            } else {
+                console.log('Wallet not connected — score not sent');
+            }
+        } catch (e) { console.error('save high score failed', e); }
+    }
+
+    function resetGame(){ if(running) return; score = 0; projectiles = []; enemies = []; player.x = canvas.width/2 - player.width/2; player.y = canvas.height - player.height - 20; lastFireTime = 0; running = true; isPaused = false; pauseButton.textContent = 'Pause (P)'; gameLoop(); }
+
+    function drawStartScreen(){ ctx.fillStyle='#1a1a38'; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.fillStyle='#3498db'; ctx.font='60px Impact'; ctx.textAlign='center'; ctx.fillText('BASE TRADER: VOLATILITY DODGE', canvas.width/2, canvas.height/2 - 40); ctx.fillStyle='white'; ctx.font='30px Inter'; ctx.fillText('Dodge Red Candles, Collect Green Candles.', canvas.width/2, canvas.height/2 + 20); ctx.fillText('Press SPACE to Start Trading', canvas.width/2, canvas.height/2 + 70); }
+
+    window.onload = function(){ drawStartScreen(); };
+    </script>
+</body>
+</html>
